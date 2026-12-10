@@ -27,24 +27,29 @@ describe('固定种子确定性对抗 Fuzz 回归与终端编排入口联合验�
     assert.deepEqual(rngA.nextBytes(19), rngB.nextBytes(19));
   });
 
-  it('在 72 轮多向量对抗变异下严守零未捕获异常、内存有界与尾随哨兵帧 100% 恢复不变量', () => {
+  it('在 88 轮多向量对抗变异下严守零未捕获异常、内存有界与尾随哨兵帧 100% 恢复不变量', () => {
     const report = runAdversarialCampaign({
       seed: 0x20261210,
-      iterations: 72,
+      iterations: 88,
     });
 
     assert.equal(report.allInvariantsHeld, true, JSON.stringify(report.violations));
     assert.equal(report.violations.length, 0);
-    assert.equal(report.vectorCounts.HEADER_LENGTH_BOMB, 12);
-    assert.equal(report.vectorCounts.BITSTREAM_BACKREF_OOB, 12);
-    assert.equal(report.vectorCounts.DECOY_STBF_GARBAGE_SPLICE, 12);
-    assert.equal(report.vectorCounts.CONTAINER_AND_PAYLOAD_BITFLIP, 12);
-    assert.equal(report.vectorCounts.MID_FRAME_TRUNCATION, 12);
-    assert.equal(report.vectorCounts.DUPLICATE_AND_TAMPER_INJECTION, 12);
-    assert.equal(report.sentinelChecksAttempted, 60);
-    assert.equal(report.sentinelChecksPassed, 60);
-    assert.ok(report.totalResyncRecoveries >= 48);
-    assert.ok(report.totalDecoysRejected >= 24);
+    assert.equal(report.vectorCounts.HEADER_LENGTH_BOMB, 8);
+    assert.equal(report.vectorCounts.BITSTREAM_BACKREF_OOB, 8);
+    assert.equal(report.vectorCounts.DECOY_STBF_GARBAGE_SPLICE, 8);
+    assert.equal(report.vectorCounts.CONTAINER_AND_PAYLOAD_BITFLIP, 8);
+    assert.equal(report.vectorCounts.MID_FRAME_TRUNCATION, 8);
+    assert.equal(report.vectorCounts.DUPLICATE_AND_TAMPER_INJECTION, 8);
+    assert.equal(report.vectorCounts.DEEP_TLV_NESTING_BOMB, 8);
+    assert.equal(report.vectorCounts.TLV_CHILD_OVERFLOW_SMUGGLE, 8);
+    assert.equal(report.vectorCounts.TLV_DUPLICATE_SIBLING_TAG, 8);
+    assert.equal(report.vectorCounts.TLV_CRITICAL_FLAG_FLIP, 8);
+    assert.equal(report.vectorCounts.V2_V1_PROJECTION_ROUNDTRIP, 8);
+    assert.equal(report.sentinelChecksAttempted, 80);
+    assert.equal(report.sentinelChecksPassed, 80);
+    assert.ok(report.totalResyncRecoveries >= 40);
+    assert.ok(report.totalDecoysRejected >= 8);
   });
 
   it('通过终端入口完成合成夹具全链路校验、离线文件升级与检查命令闭环', () => {

@@ -1,7 +1,8 @@
 import { canonicalLogicalDigest, sha256Hex } from '../protocol/checksum';
 import {
-  DecodeBudget, DecodeErrorCode, resolveDecodeBudget, ScalarTlvEntry, StubRecord,
-  TLV_TAG_SOURCE_OFFSET, TLV_TAG_UPGRADED_FROM_V1, WireCodecError, WireFrameEnvelope,
+  DecodeBudget, DecodeErrorCode, resolveDecodeBudget, StubRecord, SVAR_FLAG_V1_COMPAT_CONTRACT,
+  SVAR_HEADER_BYTES, TlvEntry, TLV_TAG_SOURCE_OFFSET, TLV_TAG_UPGRADED_FROM_V1, WireCodecError,
+  WireFrameEnvelope,
 } from '../protocol/constants';
 import { encodeArchive } from './frameCodec';
 import { ArchiveScanResult, scanArchiveStream } from './resyncScanner';
@@ -35,6 +36,11 @@ export interface UpgradeArchiveOptions {
   readonly venueEpochOverride?: number;
   readonly createdAtSecOverride?: number;
   readonly budget?: Partial<DecodeBudget>;
+  /**
+   * 归档容器声明携带 v1 受控兼容契约保护时，默认禁止升级器在没有契约清单的情况下
+   * 静默重组为无限制 v2 记录；仅显式确认由调用方负责契约对账时才允许。
+   */
+  readonly acknowledgeUnverifiedV1CompatContract?: boolean;
 }
 
 export interface ArchiveUpgradeResult {
@@ -48,18 +54,18 @@ function mergeUpgradeProvenanceExtensions(
   envelope: WireFrameEnvelope,
   attachProvenanceTlv: boolean,
   budget: DecodeBudget,
-): readonly ScalarTlvEntry[] | undefined {
+): readonly TlvEntry[] | undefined {
   const existing = envelope.record.extensions ? [...envelope.record.extensions] : [];
   if (!attachProvenanceTlv || envelope.frameVersion !== 1) {
     return existing.length > 0 ? existing : undefined;
   }
   const existingTags = new Set(existing.map((item) => item.tag));
   if (!existingTags.has(TLV_TAG_UPGRADED_FROM_V1) && existing.length < budget.maxTlvCount) {
-    existing.push({ tag: TLV_TAG_UPGRADED_FROM_V1, data: { kind: 'uint32', value: 1 } });
+    existing.push({ tag: TLV_TAG_UPGRADED_FROM_V1, critical: false, data: { kind: 'uint32', value: 1 } });
     existingTags.add(TLV_TAG_UPGRADED_FROM_V1);
   }
   if (!existingTags.has(TLV_TAG_SOURCE_OFFSET) && existing.length < budget.maxTlvCount && envelope.startOffset <= 0xffffffff) {
-    existing.push({ tag: TLV_TAG_SOURCE_OFFSET, data: { kind: 'uint32', value: envelope.startOffset >>> 0 } });
+    existing.push({ tag: TLV_TAG_SOURCE_OFFSET, critical: false, data: { kind: 'uint32', value: envelope.startOffset >>> 0 } });
   }
   return existing.length > 0 ? existing : undefined;
 }
@@ -99,6 +105,18 @@ export function upgradeArchiveToV2(input: Uint8Array, options?: UpgradeArchiveOp
       firstFault ? firstFault.primaryErrorCode : 'CONTAINER_BAD_MAGIC',
       '严格升级模式下输入归档存在损坏区间，拒绝旁路升级',
       firstFault ? firstFault.startOffset : 0,
+    );
+  }
+  if (
+    sourceScan.containerHeader
+    && (sourceScan.containerHeader.flags & SVAR_FLAG_V1_COMPAT_CONTRACT) !== 0
+    && !(options?.acknowledgeUnverifiedV1CompatContract ?? false)
+  ) {
+    // 该 v1 归档的受限票根凭证在契约清单中；无契约直接升级会把 critical 限制静默丢弃。
+    throw new WireCodecError(
+      'V1_EXPORT_CONTRACT_MISMATCH',
+      '归档声明携带 v1 受控兼容契约，禁止在未核对契约清单的情况下静默升级为无限制 v2',
+      SVAR_HEADER_BYTES,
     );
   }
 

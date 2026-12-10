@@ -1,21 +1,30 @@
 import { BitWriter } from '../protocol/bitstream';
-import { crc16Ccitt, crc32c } from '../protocol/checksum';
+import { canonicalLogicalDigest, crc16Ccitt, crc32c } from '../protocol/checksum';
 import {
-  DecodeBudget, FRAME_FLAG_COMPRESSED, LZ_STREAM_MAGIC_BYTE, OPERATION_TO_CODE,
-  resolveDecodeBudget, STBF_HEADER_BYTES, STBF_MAGIC_BYTES, StubRecord, SVAR_HEADER_BYTES,
+  DecodeBudget, FRAME_FLAG_COMPRESSED, FRAME_FLAG_HAS_EXT, LZ_STREAM_MAGIC_BYTE,
+  OPERATION_TO_CODE, resolveDecodeBudget, STBF_HEADER_BYTES, STBF_MAGIC_BYTES, StubRecord,
+  SVAR_HEADER_BYTES, TLV_CRITICAL_FLAG, TLV_TAG_COOP_POLICY_CONTAINER, TLV_TAG_OPERATOR_BADGE,
+  TLV_TAG_TERMINAL_AUDIT, TLV_TAG_VALIDITY_WINDOW, TLV_TAG_VALID_FROM_SEC, TLV_WIRE_BYTES,
+  TLV_WIRE_CONTAINER, TLV_WIRE_TYPE_MASK, TLV_WIRE_UINT32, TLV_WIRE_UTF8, WireCodecError,
 } from '../protocol/constants';
 import { EvidenceLedger } from '../reconcile/evidenceLedger';
-import { encodeContainerHeader, encodeRecordFrame } from '../wire/frameCodec';
+import { encodeArchive, encodeContainerHeader, encodeRecordFrame } from '../wire/frameCodec';
 import { scanArchiveStream } from '../wire/resyncScanner';
+import { encodeTlvSection } from '../wire/tlvCodec';
 import { upgradeArchiveToV2 } from '../wire/upgrader';
+import { projectV2ArchiveToV1, rehydrateV1CompatArchive } from '../wire/v1Compat';
 
 export type AdversarialVectorKind =
   | 'HEADER_LENGTH_BOMB' | 'BITSTREAM_BACKREF_OOB' | 'DECOY_STBF_GARBAGE_SPLICE'
-  | 'CONTAINER_AND_PAYLOAD_BITFLIP' | 'MID_FRAME_TRUNCATION' | 'DUPLICATE_AND_TAMPER_INJECTION';
+  | 'CONTAINER_AND_PAYLOAD_BITFLIP' | 'MID_FRAME_TRUNCATION' | 'DUPLICATE_AND_TAMPER_INJECTION'
+  | 'DEEP_TLV_NESTING_BOMB' | 'TLV_CHILD_OVERFLOW_SMUGGLE' | 'TLV_DUPLICATE_SIBLING_TAG'
+  | 'TLV_CRITICAL_FLAG_FLIP' | 'V2_V1_PROJECTION_ROUNDTRIP';
 
 const ALL_VECTOR_KINDS: readonly AdversarialVectorKind[] = [
   'HEADER_LENGTH_BOMB', 'BITSTREAM_BACKREF_OOB', 'DECOY_STBF_GARBAGE_SPLICE',
   'CONTAINER_AND_PAYLOAD_BITFLIP', 'MID_FRAME_TRUNCATION', 'DUPLICATE_AND_TAMPER_INJECTION',
+  'DEEP_TLV_NESTING_BOMB', 'TLV_CHILD_OVERFLOW_SMUGGLE', 'TLV_DUPLICATE_SIBLING_TAG',
+  'TLV_CRITICAL_FLAG_FLIP', 'V2_V1_PROJECTION_ROUNDTRIP',
 ];
 
 function rotl32(x: number, k: number): number {
@@ -77,12 +86,16 @@ export function buildCraftedFrameWithValidCrcs(
   options: {
     readonly frameVersion?: 1 | 2;
     readonly compressed?: boolean;
+    readonly hasExtensions?: boolean;
+    readonly operation?: number;
     readonly recordSeq?: number;
     readonly declaredCompressedLength?: number;
     readonly declaredUncompressedLength?: number;
   },
 ): Buffer {
-  const opAndFlags = OPERATION_TO_CODE.ISSUE_STUB | ((options.compressed ?? true) ? FRAME_FLAG_COMPRESSED : 0);
+  const opAndFlags = (options.operation ?? OPERATION_TO_CODE.ISSUE_STUB)
+    | ((options.compressed ?? true) ? FRAME_FLAG_COMPRESSED : 0)
+    | (options.hasExtensions ? FRAME_FLAG_HAS_EXT : 0);
   const header = Buffer.alloc(STBF_HEADER_BYTES);
   STBF_MAGIC_BYTES.copy(header, 0);
   header.writeUInt8(options.frameVersion ?? 2, 4);
@@ -93,6 +106,88 @@ export function buildCraftedFrameWithValidCrcs(
   header.writeUInt32BE(crc32c(bodyBytes) >>> 0, 18);
   header.writeUInt16BE(crc16Ccitt(header, 0, 22), 22);
   return Buffer.concat([header, Buffer.from(bodyBytes)]);
+}
+
+/** 构造承载给定 TLV 扩展区段原文的 v2 未压缩记录载荷。 */
+export function buildInnerPayloadWithRawTlvSection(
+  boothId: string,
+  stubSerial: string,
+  eventTimestampSec: number,
+  tlvSectionBytes: Uint8Array,
+): Buffer {
+  const booth = Buffer.from(boothId, 'utf8');
+  const serial = Buffer.from(stubSerial, 'utf8');
+  const fixed = Buffer.alloc(5);
+  fixed.writeUInt32BE(eventTimestampSec >>> 0, 0);
+  fixed.writeUInt8(0, 4);
+  return Buffer.concat([
+    Buffer.from([booth.byteLength]), booth,
+    Buffer.from([serial.byteLength]), serial,
+    fixed,
+    Buffer.from(tlvSectionBytes),
+  ]);
+}
+
+function tlvHeader(tag: number, critical: boolean, wireType: number, valueLen: number): Buffer {
+  const header = Buffer.alloc(4);
+  header.writeUInt8(tag, 0);
+  header.writeUInt8((critical ? TLV_CRITICAL_FLAG : 0) | (wireType & TLV_WIRE_TYPE_MASK), 1);
+  header.writeUInt16BE(valueLen, 2);
+  return header;
+}
+
+/** 构造数千层嵌套的复合 TLV 区段（原始字节，不依赖任何递归编码器）。 */
+export function buildDeepNestingTlvSection(depth: number): Buffer {
+  const levels = Math.max(1, Math.trunc(depth));
+  // 布局：[顶层计数=1] 反复 { 容器头 + 子计数=1 } 直到叶子。
+  const bytesPerLevel = 5;
+  const leafLength = 4 + 4;
+  const total = 1 + levels * bytesPerLevel + leafLength;
+  if (total - 4 > 0xffff) {
+    throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', `深度 ${levels} 的嵌套骨架超出单个 u16 容器长度上限`);
+  }
+  const out = Buffer.alloc(total);
+  let cursor = 0;
+  out[cursor++] = 1;
+  for (let level = 0; level < levels; level += 1) {
+    const valueLen = total - cursor - 4;
+    out[cursor] = TLV_TAG_COOP_POLICY_CONTAINER;
+    out[cursor + 1] = TLV_CRITICAL_FLAG | TLV_WIRE_CONTAINER;
+    out.writeUInt16BE(valueLen, cursor + 2);
+    cursor += 4;
+    out[cursor++] = 1;
+  }
+  out[cursor] = TLV_TAG_VALID_FROM_SEC;
+  out[cursor + 1] = TLV_CRITICAL_FLAG | TLV_WIRE_UINT32;
+  out.writeUInt16BE(4, cursor + 2);
+  cursor += 4;
+  out.writeUInt32BE(1_765_360_000, cursor);
+  return out;
+}
+
+/** 子 TLV 声明长度越过直接父容器尾界、却仍落在帧尾之内的走私区段。 */
+export function buildChildOverflowSmuggleSection(): Buffer {
+  // 父容器值 = [子计数=1][子头(标签 0x21 容器, 声明长度 40)]，父容器仅分配 7 字节。
+  const smuggledChild = Buffer.concat([
+    tlvHeader(TLV_TAG_VALIDITY_WINDOW, true, TLV_WIRE_CONTAINER, 40),
+    Buffer.from([0]),
+  ]);
+  const parentValue = Buffer.concat([Buffer.from([1]), smuggledChild]);
+  const parent = Buffer.concat([
+    tlvHeader(TLV_TAG_COOP_POLICY_CONTAINER, true, TLV_WIRE_CONTAINER, parentValue.byteLength),
+    parentValue,
+  ]);
+  // 尾部填充合法标量使整个区段仍落在帧内，模拟“子越父界但未越帧界”。
+  const fillerValue = Buffer.alloc(24, 0x41);
+  const filler = Buffer.concat([tlvHeader(TLV_TAG_TERMINAL_AUDIT, false, TLV_WIRE_BYTES, fillerValue.byteLength), fillerValue]);
+  return Buffer.concat([Buffer.from([2]), parent, filler]);
+}
+
+/** 同级重复标签区段。 */
+export function buildDuplicateSiblingTagSection(): Buffer {
+  const first = Buffer.concat([tlvHeader(TLV_TAG_OPERATOR_BADGE, false, TLV_WIRE_UTF8, 4), Buffer.from('OP-A', 'utf8')]);
+  const second = Buffer.concat([tlvHeader(TLV_TAG_OPERATOR_BADGE, false, TLV_WIRE_UTF8, 4), Buffer.from('OP-B', 'utf8')]);
+  return Buffer.concat([Buffer.from([2]), first, second]);
 }
 
 function craftAdversarialBitstreamBody(variant: number): Buffer {
@@ -181,6 +276,8 @@ export function runAdversarialCampaign(config: FuzzCampaignConfig): FuzzCampaign
   const vectorCounts: Record<AdversarialVectorKind, number> = {
     HEADER_LENGTH_BOMB: 0, BITSTREAM_BACKREF_OOB: 0, DECOY_STBF_GARBAGE_SPLICE: 0,
     CONTAINER_AND_PAYLOAD_BITFLIP: 0, MID_FRAME_TRUNCATION: 0, DUPLICATE_AND_TAMPER_INJECTION: 0,
+    DEEP_TLV_NESTING_BOMB: 0, TLV_CHILD_OVERFLOW_SMUGGLE: 0, TLV_DUPLICATE_SIBLING_TAG: 0,
+    TLV_CRITICAL_FLAG_FLIP: 0, V2_V1_PROJECTION_ROUNDTRIP: 0,
   };
   const violations: FuzzInvariantViolation[] = [];
   let totalResyncRecoveries = 0;
@@ -203,9 +300,30 @@ export function runAdversarialCampaign(config: FuzzCampaignConfig): FuzzCampaign
       encodeRecordFrame(rec, { frameVersion: (idx + iter) % 2 === 0 ? 1 : 2, compress: (idx + iter) % 3 !== 0, budget }),
     );
     const sentinelFrame = encodeRecordFrame(sentinelRecord, { frameVersion: 2, compress: true, budget });
+    const restrictedTargetIndex = Math.min(1, baseRecords.length - 1);
+    const restrictedRecords: readonly StubRecord[] = baseRecords.map((rec, idx) => idx === restrictedTargetIndex
+      ? {
+        ...rec,
+        extensions: [{
+          tag: TLV_TAG_COOP_POLICY_CONTAINER,
+          critical: true,
+          children: [
+            {
+              tag: TLV_TAG_VALIDITY_WINDOW,
+              critical: true,
+              children: [
+                { tag: TLV_TAG_VALID_FROM_SEC, critical: true, data: { kind: 'uint32', value: 1_765_360_000 + iter } },
+                { tag: 0x25, critical: true, data: { kind: 'uint32', value: 1_765_400_000 } },
+              ],
+            },
+          ],
+        }, { tag: 0x7e, critical: false, data: { kind: 'bytes', value: Uint8Array.from([iter & 0xff, 0x5a, 0xa5]) } }],
+      }
+      : rec);
 
-    let mutatedStream: Buffer;
+    let mutatedStream: Buffer = Buffer.alloc(0);
     let expectSentinelRecovered = true;
+    let expectedHostileCode: string | null = null;
 
     if (vectorKind === 'HEADER_LENGTH_BOMB') {
       const tinyBody = prng.nextBytes(20);
@@ -254,6 +372,89 @@ export function runAdversarialCampaign(config: FuzzCampaignConfig): FuzzCampaign
       mutatedStream = Buffer.concat([containerHeader, ...prefixFrames, exactDup, v2Equiv, tamperedRedeem, sentinelFrame]);
     }
 
+    if (vectorKind === 'DEEP_TLV_NESTING_BOMB') {
+      // 深度 1200..2000 层：骨架控制在 maxRecoveryScanBytes 窗口内，
+      // 以便验证解析器拒收后仍能越过整帧恢复尾随合法哨兵。
+      const depth = 1200 + prng.nextInt(800);
+      const section = buildDeepNestingTlvSection(depth);
+      const payload = buildInnerPayloadWithRawTlvSection('BOOTH-DEEP-D1', `STUB-DEEP-${iter}`, 1_765_380_000, section);
+      const frame = buildCraftedFrameWithValidCrcs(payload, {
+        frameVersion: 2, compressed: false, hasExtensions: true,
+        declaredCompressedLength: payload.byteLength, declaredUncompressedLength: payload.byteLength,
+      });
+      mutatedStream = Buffer.concat([containerHeader, prefixFrames[0]!, frame, sentinelFrame]);
+      expectedHostileCode = 'PAYLOAD_TLV_DEPTH_EXCEEDED';
+    } else if (vectorKind === 'TLV_CHILD_OVERFLOW_SMUGGLE') {
+      const section = buildChildOverflowSmuggleSection();
+      const payload = buildInnerPayloadWithRawTlvSection('BOOTH-SMUGGLE-S1', `STUB-SMUG-${iter}`, 1_765_381_000, section);
+      const frame = buildCraftedFrameWithValidCrcs(payload, {
+        frameVersion: 2, compressed: false, hasExtensions: true,
+        declaredCompressedLength: payload.byteLength, declaredUncompressedLength: payload.byteLength,
+      });
+      mutatedStream = Buffer.concat([containerHeader, prefixFrames[0]!, frame, sentinelFrame]);
+      expectedHostileCode = 'PAYLOAD_TLV_CHILD_OVERFLOW';
+    } else if (vectorKind === 'TLV_DUPLICATE_SIBLING_TAG') {
+      const section = buildDuplicateSiblingTagSection();
+      const payload = buildInnerPayloadWithRawTlvSection('BOOTH-DUPSIB-S1', `STUB-DUPSIB-${iter}`, 1_765_382_000, section);
+      const frame = buildCraftedFrameWithValidCrcs(payload, {
+        frameVersion: 2, compressed: false, hasExtensions: true,
+        declaredCompressedLength: payload.byteLength, declaredUncompressedLength: payload.byteLength,
+      });
+      mutatedStream = Buffer.concat([containerHeader, prefixFrames[0]!, frame, sentinelFrame]);
+      expectedHostileCode = 'PAYLOAD_TLV_DUPLICATE_TAG';
+    } else if (vectorKind === 'TLV_CRITICAL_FLAG_FLIP') {
+      // 将已注册 critical 容器在线上标志位翻转为 ancillary，模拟降级剥离攻击。
+      const tree: StubRecord = restrictedRecords[restrictedTargetIndex]!;
+      const goodFrame = Buffer.from(encodeRecordFrame(tree, { frameVersion: 2, compress: false, budget }));
+      const payloadLen = goodFrame.readUInt32BE(14);
+      const sectionLen = encodeTlvSection(tree.extensions!, budget).byteLength;
+      const sectionStart = STBF_HEADER_BYTES + payloadLen - sectionLen;
+      // 区段布局：[条目数][标签][类型标志]...，顶层第一个条目即 critical 容器。
+      const typeBytePos = sectionStart + 2;
+      const flipped = Buffer.from(goodFrame);
+      if (typeBytePos > sectionStart && typeBytePos < flipped.byteLength) {
+        flipped[typeBytePos] = flipped[typeBytePos]! & TLV_WIRE_TYPE_MASK;
+      }
+      const bodyView = flipped.subarray(STBF_HEADER_BYTES);
+      flipped.writeUInt32BE(crc32c(bodyView) >>> 0, 18);
+      flipped.writeUInt16BE(crc16Ccitt(flipped, 0, 22), 22);
+      mutatedStream = Buffer.concat([containerHeader, prefixFrames[0]!, flipped, sentinelFrame]);
+      expectedHostileCode = 'PAYLOAD_TLV_CRITICALITY_MISMATCH';
+    } else if (vectorKind === 'V2_V1_PROJECTION_ROUNDTRIP') {
+      try {
+        const v2Archive = encodeArchive(restrictedRecords, { containerVersion: 2, frameVersion: 2, compress: true, budget });
+        let strictCode = '';
+        try {
+          projectV2ArchiveToV1(v2Archive, { budget });
+        } catch (err) {
+          strictCode = err instanceof WireCodecError ? err.code : 'UNEXPECTED';
+        }
+        if (strictCode !== 'V1_EXPORT_CRITICAL_EXT_PRESENT') {
+          throw new WireCodecError('PAYLOAD_DOMAIN_CONSTRAINT', '严格模式未阻断含 critical 扩展的 v2 → v1 有损剥离');
+        }
+        const projection = projectV2ArchiveToV1(v2Archive, { allowCriticalContractExport: true, budget });
+        if (!projection.contract || projection.criticalFramesProjected < 1) {
+          throw new WireCodecError('PAYLOAD_DOMAIN_CONSTRAINT', '受控兼容投影未生成 critical 兑付限制契约');
+        }
+        const rehydrated = rehydrateV1CompatArchive(projection.projectedBuffer, projection.contract, { budget });
+        const rehydratedBySeq = new Map(rehydrated.rehydratedScan.frames.map((f) => [
+          `${f.record.boothId}#${f.record.recordSeq}`, f.logicalDigest,
+        ]));
+        for (const sourceFrame of scanArchiveStream(v2Archive, { resyncOnCorruption: false, budget }).frames) {
+          const key = `${sourceFrame.record.boothId}#${sourceFrame.record.recordSeq}`;
+          if (rehydratedBySeq.get(key) !== sourceFrame.logicalDigest) {
+            throw new WireCodecError('V1_EXPORT_CONTRACT_MISMATCH', `投影往返后帧 ${key} 逻辑摘要不一致`);
+          }
+        }
+      } catch (err) {
+        violations.push({
+          iteration: iter, vectorKind,
+          reason: `v2/v1 受控投影往返失败: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+      mutatedStream = Buffer.concat([containerHeader, ...prefixFrames, sentinelFrame]);
+    }
+
     try {
       const scan = scanArchiveStream(mutatedStream, { resyncOnCorruption: true, budget });
       totalResyncRecoveries += scan.resyncCount;
@@ -270,6 +471,12 @@ export function runAdversarialCampaign(config: FuzzCampaignConfig): FuzzCampaign
         sentinelChecksAttempted += 1;
         if (scan.frames.some((f) => f.record.stubSerial === sentinelSerial)) sentinelChecksPassed += 1;
         else violations.push({ iteration: iter, vectorKind, reason: `未能恢复尾随哨兵帧 ${sentinelSerial}` });
+      }
+      if (expectedHostileCode !== null && !scan.corruptSpans.some((span) => span.primaryErrorCode === expectedHostileCode)) {
+        violations.push({
+          iteration: iter, vectorKind,
+          reason: `畸形扩展帧未以预期错误码 ${expectedHostileCode} 隔离（实际 ${scan.corruptSpans.map((s) => s.primaryErrorCode).join(',')}）`,
+        });
       }
       const upgraded = upgradeArchiveToV2(mutatedStream, { allowBypassCorruptSpans: true, budget });
       if (!upgraded.manifest.logicalEquivalenceVerified) {

@@ -16,6 +16,13 @@ export const FRAME_FLAG_COMPRESSED = 0x10;
 export const FRAME_FLAG_HAS_EXT = 0x20;
 export const FRAME_KNOWN_BITS_MASK = 0x3f;
 
+/**
+ * SVAR 容器头 flags 低位：归档中存在受 v1 兼容契约保护的受限票根。
+ * 未携带契约文件时，升级器禁止将此归档静默重组为无限制 v2 记录。
+ */
+export const SVAR_FLAG_V1_COMPAT_CONTRACT = 0x01;
+export const SVAR_KNOWN_FLAGS_MASK = 0x0f;
+
 export const V1_BITMAP_SEAT_ZONE = 0x01;
 export const V1_BITMAP_PERK_CODE = 0x02;
 export const V1_BITMAP_DISCOUNT_CENTS = 0x04;
@@ -26,12 +33,58 @@ export const V1_BITMAP_KNOWN_MASK = 0x1f;
 export const TLV_WIRE_UTF8 = 1;
 export const TLV_WIRE_UINT32 = 2;
 export const TLV_WIRE_BYTES = 3;
+export const TLV_WIRE_CONTAINER = 4;
+
+/** 复合 TLV 头部的类型字节高位置位表示“接收方必须理解的 critical 扩展”。 */
+export const TLV_CRITICAL_FLAG = 0x80;
+export const TLV_WIRE_TYPE_MASK = 0x7f;
 
 export const TLV_TAG_OPERATOR_BADGE = 0x01;
 export const TLV_TAG_MERCHANT_CODE = 0x02;
 export const TLV_TAG_TERMINAL_REV = 0x03;
 export const TLV_TAG_UPGRADED_FROM_V1 = 0x10;
 export const TLV_TAG_SOURCE_OFFSET = 0x11;
+
+// 影院观赛厅 / 商业综合体联合结算的语义扩展标签。
+export const TLV_TAG_COOP_POLICY_CONTAINER = 0x20;
+export const TLV_TAG_VALIDITY_WINDOW = 0x21;
+export const TLV_TAG_MERCHANT_LIMIT_CODE = 0x22;
+export const TLV_TAG_TERMINAL_AUDIT = 0x23;
+export const TLV_TAG_VALID_FROM_SEC = 0x24;
+export const TLV_TAG_VALID_UNTIL_SEC = 0x25;
+
+export type TlvWireType = 1 | 2 | 3 | 4;
+
+export interface KnownTlvTagSpec {
+  readonly tag: number;
+  readonly name: string;
+  /** 该标签在协议注册表中的固有分级：critical 扩展直接决定兑付资格。 */
+  readonly critical: boolean;
+  readonly wireType: TlvWireType;
+  readonly transportProvenance?: boolean;
+}
+
+/**
+ * 已知扩展标签注册表。只有注册表中的标签才允许携带 critical 标志；
+ * 未注册标签若声明 critical 必须由接收方明确拒收，未注册且为 ancillary 时原样透传。
+ */
+export const KNOWN_TLV_TAG_SPECS: Readonly<Record<number, KnownTlvTagSpec>> = {
+  [TLV_TAG_OPERATOR_BADGE]: { tag: TLV_TAG_OPERATOR_BADGE, name: 'OPERATOR_BADGE', critical: false, wireType: TLV_WIRE_UTF8 },
+  [TLV_TAG_MERCHANT_CODE]: { tag: TLV_TAG_MERCHANT_CODE, name: 'MERCHANT_CODE', critical: false, wireType: TLV_WIRE_UINT32 },
+  [TLV_TAG_TERMINAL_REV]: { tag: TLV_TAG_TERMINAL_REV, name: 'TERMINAL_REV', critical: false, wireType: TLV_WIRE_UTF8 },
+  [TLV_TAG_UPGRADED_FROM_V1]: { tag: TLV_TAG_UPGRADED_FROM_V1, name: 'UPGRADED_FROM_V1', critical: false, wireType: TLV_WIRE_UINT32, transportProvenance: true },
+  [TLV_TAG_SOURCE_OFFSET]: { tag: TLV_TAG_SOURCE_OFFSET, name: 'SOURCE_OFFSET', critical: false, wireType: TLV_WIRE_UINT32, transportProvenance: true },
+  [TLV_TAG_COOP_POLICY_CONTAINER]: { tag: TLV_TAG_COOP_POLICY_CONTAINER, name: 'COOP_POLICY_CONTAINER', critical: true, wireType: TLV_WIRE_CONTAINER },
+  [TLV_TAG_VALIDITY_WINDOW]: { tag: TLV_TAG_VALIDITY_WINDOW, name: 'VALIDITY_WINDOW', critical: true, wireType: TLV_WIRE_CONTAINER },
+  [TLV_TAG_MERCHANT_LIMIT_CODE]: { tag: TLV_TAG_MERCHANT_LIMIT_CODE, name: 'MERCHANT_LIMIT_CODE', critical: true, wireType: TLV_WIRE_UTF8 },
+  [TLV_TAG_TERMINAL_AUDIT]: { tag: TLV_TAG_TERMINAL_AUDIT, name: 'TERMINAL_AUDIT', critical: false, wireType: TLV_WIRE_UTF8 },
+  [TLV_TAG_VALID_FROM_SEC]: { tag: TLV_TAG_VALID_FROM_SEC, name: 'VALID_FROM_SEC', critical: true, wireType: TLV_WIRE_UINT32 },
+  [TLV_TAG_VALID_UNTIL_SEC]: { tag: TLV_TAG_VALID_UNTIL_SEC, name: 'VALID_UNTIL_SEC', critical: true, wireType: TLV_WIRE_UINT32 },
+};
+
+export function getKnownTlvTagSpec(tag: number): KnownTlvTagSpec | undefined {
+  return KNOWN_TLV_TAG_SPECS[tag];
+}
 
 export type StubOperation = 'ISSUE_STUB' | 'REDEEM_PERK' | 'AMEND_NOTE' | 'CHECKPOINT_SEAL';
 
@@ -60,7 +113,11 @@ export type DecodeErrorCode =
   | 'BITSTREAM_VARINT_OVERLONG' | 'BITSTREAM_ZERO_OFFSET' | 'BITSTREAM_BACKREF_OOB'
   | 'BITSTREAM_PADDING_NONZERO' | 'BITSTREAM_LENGTH_MISMATCH'
   | 'PAYLOAD_MALFORMED_FIELD' | 'PAYLOAD_INVALID_UTF8' | 'PAYLOAD_TLV_TRUNCATED'
-  | 'PAYLOAD_TLV_DUPLICATE_TAG' | 'PAYLOAD_TLV_COUNT_EXCEEDED' | 'PAYLOAD_DOMAIN_CONSTRAINT';
+  | 'PAYLOAD_TLV_DUPLICATE_TAG' | 'PAYLOAD_TLV_COUNT_EXCEEDED' | 'PAYLOAD_DOMAIN_CONSTRAINT'
+  | 'PAYLOAD_TLV_DEPTH_EXCEEDED' | 'PAYLOAD_TLV_NODE_BUDGET_EXCEEDED'
+  | 'PAYLOAD_TLV_CHILD_OVERFLOW' | 'PAYLOAD_TLV_UNKNOWN_CRITICAL'
+  | 'PAYLOAD_TLV_CRITICALITY_MISMATCH' | 'PAYLOAD_TLV_WIRE_TYPE_MISMATCH'
+  | 'V1_EXPORT_CRITICAL_EXT_PRESENT' | 'V1_EXPORT_CONTRACT_MISMATCH';
 
 export class WireCodecError extends Error {
   public readonly code: DecodeErrorCode;
@@ -86,6 +143,10 @@ export interface DecodeBudget {
   readonly maxFramesPerArchive: number;
   readonly maxTlvCount: number;
   readonly maxStringFieldBytes: number;
+  /** 复合 TLV 最大嵌套层数（顶层条目为第 1 层）。默认 4 层。 */
+  readonly maxTlvDepth: number;
+  /** 单帧全部 TLV 节点（含容器与全部后代）总数预算。 */
+  readonly maxTlvNodes: number;
 }
 
 export const DEFAULT_DECODE_BUDGET: DecodeBudget = {
@@ -100,6 +161,8 @@ export const DEFAULT_DECODE_BUDGET: DecodeBudget = {
   maxFramesPerArchive: 10_000,
   maxTlvCount: 16,
   maxStringFieldBytes: 512,
+  maxTlvDepth: 4,
+  maxTlvNodes: 128,
 };
 
 export function resolveDecodeBudget(overrides?: Partial<DecodeBudget>): DecodeBudget {
@@ -113,7 +176,90 @@ export type ScalarTlvValue =
 
 export interface ScalarTlvEntry {
   readonly tag: number;
+  /** 线格式 critical 标志；未指定时按标签注册表分级推导。 */
+  readonly critical?: boolean;
   readonly data: ScalarTlvValue;
+}
+
+export interface CompositeTlvEntry {
+  readonly tag: number;
+  readonly critical?: boolean;
+  readonly children: readonly TlvEntry[];
+}
+
+/**
+ * 未知 ancillary 标签的保真表示：保留原始线格式类型与值字节，
+ * 重新编码后与接收到的字节完全一致。
+ */
+export interface OpaqueTlvEntry {
+  readonly tag: number;
+  readonly critical?: false;
+  readonly opaque: { readonly wireType: number; readonly value: Uint8Array };
+}
+
+/** 标量条目保持既有单层兼容语义；容器条目承载分层嵌套复合扩展。 */
+export type TlvEntry = ScalarTlvEntry | CompositeTlvEntry | OpaqueTlvEntry;
+
+export function isCompositeTlvEntry(entry: TlvEntry): entry is CompositeTlvEntry {
+  return Array.isArray((entry as CompositeTlvEntry).children);
+}
+
+export function isOpaqueTlvEntry(entry: TlvEntry): entry is OpaqueTlvEntry {
+  return (entry as OpaqueTlvEntry).opaque !== undefined;
+}
+
+export function tlvEntryCriticality(entry: TlvEntry): boolean {
+  const spec = getKnownTlvTagSpec(entry.tag);
+  if (spec) return spec.critical;
+  return entry.critical ?? false;
+}
+
+export function countTlvNodes(entries: readonly TlvEntry[] | undefined): number {
+  if (!entries) return 0;
+  let total = 0;
+  const stack: TlvEntry[][] = [entries as TlvEntry[]];
+  while (stack.length > 0) {
+    const level = stack.pop()!;
+    for (const entry of level) {
+      total += 1;
+      if (isCompositeTlvEntry(entry)) stack.push(entry.children as TlvEntry[]);
+    }
+  }
+  return total;
+}
+
+export function tlvTreeDepth(entries: readonly TlvEntry[] | undefined): number {
+  if (!entries || entries.length === 0) return 0;
+  let maxDepth = 0;
+  const stack: Array<{ readonly entries: readonly TlvEntry[]; readonly depth: number }> = [{ entries, depth: 1 }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > maxDepth) maxDepth = current.depth;
+    for (const entry of current.entries) {
+      if (isCompositeTlvEntry(entry) && entry.children.length > 0) {
+        stack.push({ entries: entry.children, depth: current.depth + 1 });
+      }
+    }
+  }
+  return maxDepth;
+}
+
+export function collectCriticalTlvNodes(entries: readonly TlvEntry[] | undefined): number {
+  if (!entries) return 0;
+  let count = 0;
+  const stack: TlvEntry[][] = [entries as TlvEntry[]];
+  while (stack.length > 0) {
+    const level = stack.pop()!;
+    for (const entry of level) {
+      if (tlvEntryCriticality(entry)) count += 1;
+      if (isCompositeTlvEntry(entry)) stack.push(entry.children as TlvEntry[]);
+    }
+  }
+  return count;
+}
+
+export function hasCriticalExtensions(record: StubRecord): boolean {
+  return collectCriticalTlvNodes(record.extensions) > 0;
 }
 
 export interface StubRecord {
@@ -127,7 +273,7 @@ export interface StubRecord {
   readonly discountCents?: number;
   readonly noteText?: string;
   readonly sealedCount?: number;
-  readonly extensions?: readonly ScalarTlvEntry[];
+  readonly extensions?: readonly TlvEntry[];
 }
 
 export interface ContainerHeader {
@@ -196,7 +342,38 @@ export function decodeStrictUtf8(source: Uint8Array, byteOffset: number, maxByte
 }
 
 export function isTransportProvenanceTag(tag: number): boolean {
+  const spec = getKnownTlvTagSpec(tag);
+  if (spec?.transportProvenance) return true;
   return tag >= 0x10 && tag <= 0x1f;
+}
+
+/**
+ * 验证扩展树的每个层级都通过预算校验，并将任意未知 critical 标签明确拒收。
+ * 编码路径与重打包路径共用此入口，确保 critical 分级在处理全程一致。
+ */
+export function validateTlvCriticality(entries: readonly TlvEntry[] | undefined, byteOffset = 0): void {
+  if (!entries) return;
+  const stack: TlvEntry[][] = [entries as TlvEntry[]];
+  while (stack.length > 0) {
+    for (const entry of stack.pop()!) {
+      const spec = getKnownTlvTagSpec(entry.tag);
+      if (!spec && (entry.critical ?? false)) {
+        throw new WireCodecError(
+          'PAYLOAD_TLV_UNKNOWN_CRITICAL',
+          `未知 critical 扩展标签 0x${entry.tag.toString(16)} 无法安全解释`,
+          byteOffset,
+        );
+      }
+      if (spec && (entry.critical ?? spec.critical) !== spec.critical) {
+        throw new WireCodecError(
+          'PAYLOAD_TLV_CRITICALITY_MISMATCH',
+          `标签 0x${entry.tag.toString(16)} 的 critical 分级被翻转`,
+          byteOffset,
+        );
+      }
+      if (isCompositeTlvEntry(entry)) stack.push(entry.children as TlvEntry[]);
+    }
+  }
 }
 
 export function validateStubRecordDomain(record: StubRecord, budget: DecodeBudget, byteOffset = 0): void {
@@ -235,7 +412,16 @@ export function validateStubRecordDomain(record: StubRecord, budget: DecodeBudge
   if (record.seatZone !== undefined && (record.seatZone.length === 0 || Buffer.byteLength(record.seatZone, 'utf8') > budget.maxStringFieldBytes)) {
     throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', '观赛分区字段为空或超出长度预算', byteOffset);
   }
-  if (record.extensions && record.extensions.length > budget.maxTlvCount) {
-    throw new WireCodecError('PAYLOAD_TLV_COUNT_EXCEEDED', `扩展 TLV 数量 ${record.extensions.length} 超出上限 ${budget.maxTlvCount}`, byteOffset);
+  if (record.extensions) {
+    if (record.extensions.length > budget.maxTlvCount) {
+      throw new WireCodecError('PAYLOAD_TLV_COUNT_EXCEEDED', `扩展 TLV 数量 ${record.extensions.length} 超出上限 ${budget.maxTlvCount}`, byteOffset);
+    }
+    if (tlvTreeDepth(record.extensions) > budget.maxTlvDepth) {
+      throw new WireCodecError('PAYLOAD_TLV_DEPTH_EXCEEDED', `扩展 TLV 嵌套深度超出上限 ${budget.maxTlvDepth}`, byteOffset);
+    }
+    if (countTlvNodes(record.extensions) > budget.maxTlvNodes) {
+      throw new WireCodecError('PAYLOAD_TLV_NODE_BUDGET_EXCEEDED', `扩展 TLV 节点总数超出上限 ${budget.maxTlvNodes}`, byteOffset);
+    }
+    validateTlvCriticality(record.extensions, byteOffset);
   }
 }

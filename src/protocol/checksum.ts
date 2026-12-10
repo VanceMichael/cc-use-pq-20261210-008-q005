@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { isTransportProvenanceTag, ScalarTlvEntry, StubRecord } from './constants';
+import {
+  isCompositeTlvEntry, StubRecord, TlvEntry, tlvEntryCriticality,
+} from './constants';
 
 const CRC16_TABLE = buildCrc16CcittTable();
 const CRC32C_TABLE = buildCrc32cTable();
@@ -91,19 +93,44 @@ export function sha256Hex(source: Uint8Array, start = 0, end = source.byteLength
   return createHash('sha256').update(source.subarray(bounds.start, bounds.end)).digest('hex');
 }
 
-function serializeSemanticExtensions(extensions: readonly ScalarTlvEntry[] | undefined): string {
+/**
+ * 规范化语义扩展序列化。
+ *
+ * - 传输溯源标签（0x10..0x1f）与非关键 ancillary 扩展不参与摘要，
+ *   因此仅在追踪标签上增减的帧仍被判为跨版本等价重复。
+ * - 其余（含全部 critical）扩展按标签升序展开，容器层级以显式括号保留，
+ *   层级结构与取值共同决定摘要；未知 ancillary 原文同样按原始字节纳入。
+ */
+function serializeSemanticExtensions(extensions: readonly TlvEntry[] | undefined): string {
   if (!extensions || extensions.length === 0) return '';
-  const semantic = extensions
-    .filter((entry) => !isTransportProvenanceTag(entry.tag))
-    .slice()
-    .sort((left, right) => left.tag - right.tag);
-  return semantic
-    .map((item) => {
-      if (item.data.kind === 'utf8') return `${item.tag}:u:${Buffer.from(item.data.value, 'utf8').toString('hex')}`;
-      if (item.data.kind === 'uint32') return `${item.tag}:n:${item.data.value >>> 0}`;
-      return `${item.tag}:b:${Buffer.from(item.data.value).toString('hex')}`;
-    })
-    .join('|');
+  const out: string[] = [];
+  const stack: Array<{ readonly entries: readonly TlvEntry[]; index: number }> = [{ entries: extensions, index: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.index >= frame.entries.length) {
+      stack.pop();
+      if (stack.length > 0) out.push(')');
+      continue;
+    }
+    const entry = frame.entries[frame.index]!;
+    frame.index += 1;
+    const semantic = tlvEntryCriticality(entry);
+    if (!semantic) continue;
+
+    if (isCompositeTlvEntry(entry)) {
+      out.push(`${entry.tag}{`);
+      stack.push({ entries: entry.children as TlvEntry[], index: 0 });
+      continue;
+    }
+    if ('opaque' in entry) {
+      out.push(`${entry.tag}:o:${entry.opaque.wireType}:${Buffer.from(entry.opaque.value).toString('hex')}`);
+      continue;
+    }
+    if (entry.data.kind === 'utf8') out.push(`${entry.tag}:u:${Buffer.from(entry.data.value, 'utf8').toString('hex')}`);
+    else if (entry.data.kind === 'uint32') out.push(`${entry.tag}:n:${entry.data.value >>> 0}`);
+    else out.push(`${entry.tag}:b:${Buffer.from(entry.data.value).toString('hex')}`);
+  }
+  return out.join('|');
 }
 
 export function canonicalLogicalRepresentation(record: StubRecord): string {

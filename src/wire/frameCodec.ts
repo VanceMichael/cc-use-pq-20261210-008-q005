@@ -3,12 +3,13 @@ import { canonicalLogicalDigest, crc16Ccitt, crc32c, sha256Hex } from '../protoc
 import {
   CODE_TO_OPERATION, ContainerHeader, DecodeBudget, decodeStrictUtf8, DEFAULT_DECODE_BUDGET,
   FRAME_FLAG_COMPRESSED, FRAME_FLAG_HAS_EXT, FRAME_KNOWN_BITS_MASK, FRAME_OP_MASK,
-  OPERATION_TO_CODE, resolveDecodeBudget, ScalarTlvEntry, STBF_HEADER_BYTES, STBF_MAGIC_BYTES,
+  OPERATION_TO_CODE, resolveDecodeBudget, STBF_HEADER_BYTES, STBF_MAGIC_BYTES,
   STBF_MAGIC_U32, StubRecord, SupportedWireVersion, SVAR_HEADER_BYTES, SVAR_MAGIC_BYTES,
-  SVAR_MAGIC_U32, TLV_WIRE_BYTES, TLV_WIRE_UINT32, TLV_WIRE_UTF8, V1_BITMAP_DISCOUNT_CENTS,
-  V1_BITMAP_KNOWN_MASK, V1_BITMAP_NOTE_TEXT, V1_BITMAP_PERK_CODE, V1_BITMAP_SEALED_COUNT,
-  V1_BITMAP_SEAT_ZONE, validateStubRecordDomain, WireCodecError, WireFrameEnvelope, WireFrameHeader,
+  SVAR_MAGIC_U32, SVAR_KNOWN_FLAGS_MASK, TlvEntry, V1_BITMAP_DISCOUNT_CENTS, V1_BITMAP_KNOWN_MASK,
+  V1_BITMAP_NOTE_TEXT, V1_BITMAP_PERK_CODE, V1_BITMAP_SEALED_COUNT, V1_BITMAP_SEAT_ZONE,
+  validateStubRecordDomain, WireCodecError, WireFrameEnvelope, WireFrameHeader,
 } from '../protocol/constants';
+import { decodeTlvSection, encodeTlvSection } from './tlvCodec';
 
 export interface FrameEncodeOptions {
   readonly frameVersion?: SupportedWireVersion;
@@ -55,7 +56,7 @@ export function decodeContainerHeader(source: Uint8Array, byteOffset = 0): Conta
   const flags = view.readUInt8(5);
   const venueEpoch = view.readUInt16BE(6);
   const createdAtSec = view.readUInt32BE(8);
-  if (view.readUInt16BE(12) !== 0 || (flags & 0xf0) !== 0) {
+  if (view.readUInt16BE(12) !== 0 || (flags & ~SVAR_KNOWN_FLAGS_MASK & 0xff) !== 0) {
     throw new WireCodecError('CONTAINER_HEADER_CRC_MISMATCH', '容器头保留字段包含未知标志位', byteOffset);
   }
   const expectedCrc = crc16Ccitt(view, 0, 14);
@@ -94,51 +95,8 @@ function buildPresenceBitmap(record: StubRecord): number {
   return bitmap;
 }
 
-function encodeScalarTlvSection(extensions: readonly ScalarTlvEntry[], budget: DecodeBudget): Buffer {
-  if (extensions.length > budget.maxTlvCount) {
-    throw new WireCodecError('PAYLOAD_TLV_COUNT_EXCEEDED', `TLV 条目数 ${extensions.length} 超出上限`);
-  }
-  const seenTags = new Set<number>();
-  const parts: Buffer[] = [Buffer.from([extensions.length])];
-
-  for (const item of extensions) {
-    if (!Number.isInteger(item.tag) || item.tag < 1 || item.tag > 255) {
-      throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', `非法 TLV 标签号 ${item.tag}`);
-    }
-    if (seenTags.has(item.tag)) {
-      throw new WireCodecError('PAYLOAD_TLV_DUPLICATE_TAG', `重复的同级 TLV 标签 0x${item.tag.toString(16)}`);
-    }
-    seenTags.add(item.tag);
-
-    let wireType: number;
-    let valueBytes: Buffer;
-    if (item.data.kind === 'utf8') {
-      wireType = TLV_WIRE_UTF8;
-      valueBytes = Buffer.from(item.data.value, 'utf8');
-      if (valueBytes.byteLength > budget.maxStringFieldBytes) {
-        throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', 'TLV 文本值超出长度预算');
-      }
-    } else if (item.data.kind === 'uint32') {
-      wireType = TLV_WIRE_UINT32;
-      if (!Number.isInteger(item.data.value) || item.data.value < 0 || item.data.value > 0xffffffff) {
-        throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', 'TLV uint32 数值越界');
-      }
-      valueBytes = Buffer.alloc(4);
-      valueBytes.writeUInt32BE(item.data.value >>> 0, 0);
-    } else {
-      wireType = TLV_WIRE_BYTES;
-      valueBytes = Buffer.from(item.data.value);
-      if (valueBytes.byteLength > budget.maxStringFieldBytes) {
-        throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', 'TLV 字节数组超出长度预算');
-      }
-    }
-    const itemHeader = Buffer.alloc(4);
-    itemHeader.writeUInt8(item.tag, 0);
-    itemHeader.writeUInt8(wireType, 1);
-    itemHeader.writeUInt16BE(valueBytes.byteLength, 2);
-    parts.push(itemHeader, valueBytes);
-  }
-  return Buffer.concat(parts);
+function encodeTlvExtensionsSection(extensions: readonly TlvEntry[], budget: DecodeBudget): Buffer {
+  return encodeTlvSection(extensions, budget);
 }
 
 function encodeInnerRecordPayload(record: StubRecord, version: SupportedWireVersion, budget: DecodeBudget): {
@@ -174,7 +132,7 @@ function encodeInnerRecordPayload(record: StubRecord, version: SupportedWireVers
     throw new WireCodecError('FRAME_INVALID_FLAGS', 'STBF v1 帧不支持携带扩展 TLV 段');
   }
   const hasExtensions = version === 2 && Boolean(record.extensions && record.extensions.length > 0);
-  if (hasExtensions) parts.push(encodeScalarTlvSection(record.extensions!, budget));
+  if (hasExtensions) parts.push(encodeTlvExtensionsSection(record.extensions!, budget));
   return { payload: Buffer.concat(parts), hasExtensions };
 }
 
@@ -240,55 +198,12 @@ export function decodeFrameHeaderAt(source: Uint8Array, byteOffset: number, budg
   return header;
 }
 
-function decodeScalarTlvSection(payload: Uint8Array, cursorStart: number, baseByteOffset: number, budget: DecodeBudget): {
-  readonly entries: ScalarTlvEntry[];
+function decodeExtensionsSection(payload: Uint8Array, cursorStart: number, baseByteOffset: number, budget: DecodeBudget): {
+  readonly entries: TlvEntry[];
   readonly nextCursor: number;
 } {
-  if (cursorStart >= payload.byteLength) {
-    throw new WireCodecError('PAYLOAD_TLV_TRUNCATED', '已置位扩展标志但缺少 TLV 计数头', baseByteOffset + cursorStart);
-  }
-  const count = payload[cursorStart]!;
-  if (count === 0 || count > budget.maxTlvCount) {
-    throw new WireCodecError('PAYLOAD_TLV_COUNT_EXCEEDED', `非法 TLV 条目计数 ${count}`, baseByteOffset + cursorStart);
-  }
-  let cursor = cursorStart + 1;
-  const seenTags = new Set<number>();
-  const entries: ScalarTlvEntry[] = [];
-  const view = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength);
-
-  for (let idx = 0; idx < count; idx += 1) {
-    if (cursor + 4 > payload.byteLength) {
-      throw new WireCodecError('PAYLOAD_TLV_TRUNCATED', 'TLV 头部在帧边界前截断', baseByteOffset + cursor);
-    }
-    const tag = view.readUInt8(cursor);
-    const wireType = view.readUInt8(cursor + 1);
-    const valueLen = view.readUInt16BE(cursor + 2);
-    const itemOffset = baseByteOffset + cursor;
-    cursor += 4;
-
-    if (tag === 0) throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', 'TLV 标签不得为 0', itemOffset);
-    if (seenTags.has(tag)) throw new WireCodecError('PAYLOAD_TLV_DUPLICATE_TAG', `重复 TLV 标签 0x${tag.toString(16)}`, itemOffset);
-    seenTags.add(tag);
-
-    if (cursor + valueLen > payload.byteLength) {
-      throw new WireCodecError('PAYLOAD_TLV_TRUNCATED', `TLV 声明长度 ${valueLen} 越出帧尾边界`, itemOffset);
-    }
-    const slice = payload.subarray(cursor, cursor + valueLen);
-    cursor += valueLen;
-
-    if (wireType === TLV_WIRE_UTF8) {
-      entries.push({ tag, data: { kind: 'utf8', value: decodeStrictUtf8(slice, itemOffset, budget.maxStringFieldBytes) } });
-    } else if (wireType === TLV_WIRE_UINT32) {
-      if (valueLen !== 4) throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', 'uint32 TLV 长度必须为 4', itemOffset);
-      entries.push({ tag, data: { kind: 'uint32', value: Buffer.from(slice.buffer, slice.byteOffset, 4).readUInt32BE(0) } });
-    } else if (wireType === TLV_WIRE_BYTES) {
-      if (valueLen > budget.maxStringFieldBytes) throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', '二进制 TLV 超出单字段预算', itemOffset);
-      entries.push({ tag, data: { kind: 'bytes', value: Uint8Array.from(slice) } });
-    } else {
-      throw new WireCodecError('PAYLOAD_MALFORMED_FIELD', `未知 TLV 标量编码类型 ${wireType}`, itemOffset);
-    }
-  }
-  return { entries, nextCursor: cursor };
+  const parsed = decodeTlvSection(payload, cursorStart, payload.byteLength, baseByteOffset, budget);
+  return { entries: parsed.entries, nextCursor: parsed.nextCursor };
 }
 
 function decodeInnerRecordPayload(payload: Uint8Array, header: WireFrameHeader, baseByteOffset: number, budget: DecodeBudget): StubRecord {
@@ -340,9 +255,9 @@ function decodeInnerRecordPayload(payload: Uint8Array, header: WireFrameHeader, 
     cursor += 4;
   }
 
-  let extensions: ScalarTlvEntry[] | undefined;
+  let extensions: TlvEntry[] | undefined;
   if (header.hasExtensions) {
-    const parsedTlv = decodeScalarTlvSection(payload, cursor, baseByteOffset, budget);
+    const parsedTlv = decodeExtensionsSection(payload, cursor, baseByteOffset, budget);
     extensions = parsedTlv.entries;
     cursor = parsedTlv.nextCursor;
   }

@@ -1,11 +1,15 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { buildCraftedFrameWithValidCrcs, runAdversarialCampaign } from '../adversarial/fuzzCampaign';
-import { StubRecord } from '../protocol/constants';
+import {
+  collectCriticalTlvNodes, DecodeBudget, hasCriticalExtensions, isCompositeTlvEntry, resolveDecodeBudget,
+  StubRecord, TlvEntry, tlvTreeDepth,
+} from '../protocol/constants';
 import { EvidenceLedger, reconcileScannedFrames } from '../reconcile/evidenceLedger';
 import { encodeArchive, encodeRecordFrame } from '../wire/frameCodec';
 import { scanArchiveStream } from '../wire/resyncScanner';
 import { upgradeArchiveToV2 } from '../wire/upgrader';
+import { projectV2ArchiveToV1, rehydrateV1CompatArchive } from '../wire/v1Compat';
 
 interface SpoolFixtureFile {
   readonly venueMeta: { readonly venueEpoch: number; readonly createdAtSec: number; readonly description: string };
@@ -151,14 +155,149 @@ function runUpgrade(args: readonly string[]): number {
 
 function runFuzzCheck(args: readonly string[]): number {
   const seed = Number.parseInt(readFlagValue(args, '--seed') ?? '20261210', 10);
-  const iterations = Number.parseInt(readFlagValue(args, '--iterations') ?? '60', 10);
+  const iterations = Number.parseInt(readFlagValue(args, '--iterations') ?? '88', 10);
+  const maxTlvDepth = readFlagValue(args, '--max-depth');
+  const maxTlvNodes = readFlagValue(args, '--max-nodes');
   if (!Number.isInteger(seed) || !Number.isInteger(iterations) || iterations < 1) {
     process.stderr.write('种子与迭代次数必须为有效整数\n');
     return 2;
   }
-  const report = runAdversarialCampaign({ seed, iterations });
+  const budget: Partial<DecodeBudget> = {
+    ...(maxTlvDepth !== undefined ? { maxTlvDepth: Number.parseInt(maxTlvDepth, 10) } : {}),
+    ...(maxTlvNodes !== undefined ? { maxTlvNodes: Number.parseInt(maxTlvNodes, 10) } : {}),
+  };
+  if (
+    (maxTlvDepth !== undefined && (!Number.isInteger(budget.maxTlvDepth) || (budget.maxTlvDepth ?? 0) < 1))
+    || (maxTlvNodes !== undefined && (!Number.isInteger(budget.maxTlvNodes) || (budget.maxTlvNodes ?? 0) < 1))
+  ) {
+    process.stderr.write('TLV 深度/节点预算必须为正整数\n');
+    return 2;
+  }
+  const report = runAdversarialCampaign({ seed, iterations, budget });
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   return report.allInvariantsHeld ? 0 : 1;
+}
+
+function readBudgetFlags(args: readonly string[]): Partial<DecodeBudget> {
+  const depth = readFlagValue(args, '--max-depth');
+  const nodes = readFlagValue(args, '--max-nodes');
+  return {
+    ...(depth !== undefined ? { maxTlvDepth: Number.parseInt(depth, 10) } : {}),
+    ...(nodes !== undefined ? { maxTlvNodes: Number.parseInt(nodes, 10) } : {}),
+  };
+}
+
+/**
+ * 受控 v1 兼容导出：
+ *   默认严格模式，遇到 critical 帧拒收；
+ *   --allow-critical-contract 时输出 <output> 与 <output>.v1contract.json 契约清单。
+ */
+function runExportV1(args: readonly string[]): number {
+  const inputRel = readFlagValue(args, '--input');
+  const outputRel = readFlagValue(args, '--output');
+  if (!inputRel || !outputRel) {
+    process.stderr.write('用法: export-v1 --input <v2.svar> --output <v1.svar> [--allow-critical-contract] [--max-depth N] [--max-nodes N]\n');
+    return 2;
+  }
+  const allowCriticalContract = args.includes('--allow-critical-contract');
+  const raw = readFileSync(resolve(process.cwd(), inputRel));
+  try {
+    const projection = projectV2ArchiveToV1(raw, {
+      allowCriticalContractExport: allowCriticalContract,
+      budget: readBudgetFlags(args),
+    });
+    writeFileSync(resolve(process.cwd(), outputRel), projection.projectedBuffer);
+    if (projection.contract) {
+      writeFileSync(
+        resolve(process.cwd(), `${outputRel}.v1contract.json`),
+        `${JSON.stringify(projection.contract, null, 2)}\n`,
+      );
+    }
+    process.stdout.write(`${JSON.stringify({
+      status: 'exported',
+      strictMode: projection.strictMode,
+      primaryFrameCount: projection.primaryFrameCount,
+      criticalFramesProjected: projection.criticalFramesProjected,
+      ancillaryOnlyFramesProjected: projection.ancillaryOnlyFramesProjected,
+      criticalRestrictionsPreserved: projection.criticalRestrictionsPreserved,
+      contractWritten: projection.contract !== null,
+      diagnostics: projection.diagnostics,
+    }, null, 2)}\n`);
+    return 0;
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+/** 使用契约清单将受控 v1 归档回升为 v2，并逐帧核验 critical 限制未被篡改。 */
+function runRehydrateV1(args: readonly string[]): number {
+  const inputRel = readFlagValue(args, '--input');
+  const contractRel = readFlagValue(args, '--contract');
+  const outputRel = readFlagValue(args, '--output');
+  if (!inputRel || !contractRel || !outputRel) {
+    process.stderr.write('用法: rehydrate-v1 --input <v1.svar> --contract <v1contract.json> --output <v2.svar>\n');
+    return 2;
+  }
+  try {
+    const raw = readFileSync(resolve(process.cwd(), inputRel));
+    const contract = JSON.parse(readFileSync(resolve(process.cwd(), contractRel), 'utf8'));
+    const result = rehydrateV1CompatArchive(raw, contract, { budget: readBudgetFlags(args) });
+    writeFileSync(resolve(process.cwd(), outputRel), result.rehydratedBuffer);
+    process.stdout.write(`${JSON.stringify({
+      status: 'rehydrated',
+      frameCount: result.rehydratedScan.frames.length,
+      verifiedBindings: result.verifiedBindings,
+      criticalNodesRestored: result.criticalNodesRestored,
+    }, null, 2)}\n`);
+    return 0;
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+/** 汇总每帧 TLV 深度、节点数与 critical 分级，供现场终端核对扩展布局。 */
+function runTlvInspect(args: readonly string[]): number {
+  const inputRel = readFlagValue(args, '--input');
+  if (!inputRel) {
+    process.stderr.write('用法: tlv-inspect --input <archive.svar>\n');
+    return 2;
+  }
+  const raw = readFileSync(resolve(process.cwd(), inputRel));
+  const scan = scanArchiveStream(raw, { resyncOnCorruption: true, budget: readBudgetFlags(args) });
+  const budget = resolveDecodeBudget(readBudgetFlags(args));
+  const frames = scan.frames.map((frame) => ({
+    frameIndex: frame.frameIndex,
+    boothId: frame.record.boothId,
+    recordSeq: frame.record.recordSeq,
+    frameVersion: frame.frameVersion,
+    logicalDigest: frame.logicalDigest,
+    tlvDepth: tlvTreeDepth(frame.record.extensions),
+    tlvNodes: frame.record.extensions ? countNodes(frame.record.extensions) : 0,
+    criticalNodes: collectCriticalTlvNodes(frame.record.extensions),
+    hasCriticalRestrictions: hasCriticalExtensions(frame.record),
+  }));
+  process.stdout.write(`${JSON.stringify({
+    archiveSha256: scan.archiveSha256,
+    isClean: scan.isClean,
+    budget: { maxTlvDepth: budget.maxTlvDepth, maxTlvNodes: budget.maxTlvNodes },
+    frames,
+    corruptSpans: scan.corruptSpans,
+  }, null, 2)}\n`);
+  return 0;
+}
+
+function countNodes(entries: readonly TlvEntry[]): number {
+  let count = 0;
+  const stack: TlvEntry[][] = [entries as TlvEntry[]];
+  while (stack.length > 0) {
+    for (const entry of stack.pop()!) {
+      count += 1;
+      if (isCompositeTlvEntry(entry)) stack.push(entry.children as TlvEntry[]);
+    }
+  }
+  return count;
 }
 
 export function runCli(argv: readonly string[]): number {
@@ -168,8 +307,11 @@ export function runCli(argv: readonly string[]): number {
     case 'inspect': return runInspect(rest);
     case 'upgrade': return runUpgrade(rest);
     case 'fuzz-check': return runFuzzCheck(rest);
+    case 'export-v1': return runExportV1(rest);
+    case 'rehydrate-v1': return runRehydrateV1(rest);
+    case 'tlv-inspect': return runTlvInspect(rest);
     default:
-      process.stderr.write('可用子命令: fixture-verify | inspect | upgrade | fuzz-check\n');
+      process.stderr.write('可用子命令: fixture-verify | inspect | upgrade | fuzz-check | export-v1 | rehydrate-v1 | tlv-inspect\n');
       return 2;
   }
 }
